@@ -47,6 +47,32 @@ const SCALE_FAMILIES: Record<string, string> = {
   'Altered': 'Melodic Minor',
 }
 
+// Tiebreaker: how likely each mode is to be a functional tonal centre in real music.
+// Only applies when two keys have the same weighted score — does not override a better raw score.
+const MODE_PREFERENCE: Record<string, number> = {
+  'Ionian (Major)': 1.00,
+  'Aeolian (Natural Minor)': 0.95,
+  'Dorian': 0.85,
+  'Mixolydian': 0.85,
+  'Phrygian Dominant': 0.78,
+  'Harmonic Minor': 0.78,
+  'Phrygian': 0.72,
+  'Lydian': 0.70,
+  'Melodic Minor': 0.68,
+  'Lydian Dominant': 0.62,
+  'Mixolydian ♭6': 0.58,
+  'Dorian ♭2': 0.50,
+  'Lydian Augmented': 0.50,
+  'Ionian ♯5': 0.48,
+  'Dorian ♯4': 0.45,
+  'Locrian ♮2': 0.40,
+  'Lydian ♯2': 0.38,
+  'Locrian ♮6': 0.32,
+  'Altered': 0.30,
+  'Super Locrian ♭♭7': 0.18,
+  'Locrian': 0.05, // Almost never a functional tonal centre; only flag when nothing else fits
+}
+
 // ─── Exported Types ──────────────────────────────────────────
 
 export interface ChordAnalysis {
@@ -228,7 +254,8 @@ export function transposeChords(chords: string[], semitones: number): string[] {
 // ─── Key Scoring ─────────────────────────────────────────────
 
 interface ScoreResult {
-  score: number
+  score: number         // raw diatonic fraction (for internal use)
+  weightedScore: number // diatonic=1.0, borrowed=0.5, outside=0 (for ranking)
   diatonic: boolean[]
   borrowedFrom: (string | null)[]
 }
@@ -300,12 +327,12 @@ export function scoreKey(
   scaleName: string,
 ): ScoreResult {
   const intervals = SCALE_DEFINITIONS[scaleName]
-  if (!intervals) return { score: 0, diatonic: [], borrowedFrom: [] }
+  if (!intervals) return { score: 0, weightedScore: 0, diatonic: [], borrowedFrom: [] }
 
   const diatonic = buildDiatonicChords(rootIndex, intervals)
   const validChords = parsedChords.filter(Boolean) as ParsedChord[]
 
-  if (validChords.length === 0) return { score: 0, diatonic: [], borrowedFrom: [] }
+  if (validChords.length === 0) return { score: 0, weightedScore: 0, diatonic: [], borrowedFrom: [] }
 
   const isDiatonic: boolean[] = []
   const borrowedFrom: (string | null)[] = []
@@ -338,9 +365,12 @@ export function scoreKey(
   }
 
   const diatonicCount = isDiatonic.filter(Boolean).length
+  const borrowedCount = borrowedFrom.filter(b => b !== null).length
   const score = diatonicCount / validChords.length
+  // Weighted: diatonic full credit, borrowed half credit, truly outside = 0
+  const weightedScore = (diatonicCount + 0.5 * borrowedCount) / validChords.length
 
-  return { score, diatonic: isDiatonic, borrowedFrom }
+  return { score, weightedScore, diatonic: isDiatonic, borrowedFrom }
 }
 
 // ─── Best Key ────────────────────────────────────────────────
@@ -356,19 +386,69 @@ interface BestKeyCandidate {
   diatonicChords: string[]
 }
 
-function findBestKey(parsedChords: Array<ParsedChord | null>): BestKeyCandidate {
+/**
+ * Tiebreaker bonus: rewards keys where the first or last chord is the tonic,
+ * or the most-repeated root is the tonic.
+ * Only meaningful when two keys score identically — kept tiny so it never
+ * overrides a genuinely better raw score.
+ */
+function computeTonicBonus(
+  parsedChords: Array<ParsedChord | null>,
+  rootIndex: number,
+  intervals: number[],
+): number {
+  const diatonic = buildDiatonicChords(rootIndex, intervals)
+  const tonic = diatonic[0]
+  const valid = parsedChords.filter(Boolean) as ParsedChord[]
+  if (valid.length === 0) return 0
+
+  let bonus = 0
+
+  // First chord is the tonic
+  if (noteToIndex(valid[0].root) === tonic.root && valid[0].quality === tonic.quality) bonus += 0.15
+  // Last chord is the tonic
+  const last = valid[valid.length - 1]
+  if (noteToIndex(last.root) === tonic.root && last.quality === tonic.quality) bonus += 0.10
+  // Most-frequent root is the tonic
+  const freq: Record<number, number> = {}
+  valid.forEach(c => { const i = noteToIndex(c.root); freq[i] = (freq[i] ?? 0) + 1 })
+  const topRoot = Number(Object.entries(freq).sort((a, b) => b[1] - a[1])[0]?.[0] ?? -1)
+  if (topRoot === tonic.root) bonus += 0.05
+
+  return bonus
+}
+
+/**
+ * Find the best key for a set of chords.
+ * @param useTonicBonus  When true (default) rewards keys whose I chord matches
+ *   the first/last chord — great for the full song.  Set false for modulation
+ *   windows where the first chord is not necessarily the new tonic.
+ */
+function findBestKey(
+  parsedChords: Array<ParsedChord | null>,
+  { useTonicBonus = true }: { useTonicBonus?: boolean } = {},
+): BestKeyCandidate {
   let best: BestKeyCandidate | null = null
+  let bestEffective = -1
 
   for (let r = 0; r < 12; r++) {
     for (const [scaleName, intervals] of Object.entries(SCALE_DEFINITIONS)) {
       const result = scoreKey(parsedChords, r, scaleName)
-      if (!best || result.score > best.score) {
+      const modePref = MODE_PREFERENCE[scaleName] ?? 0.5
+      const tonicBonus = useTonicBonus ? computeTonicBonus(parsedChords, r, intervals) : 0
+      // Primary ranking: weighted score
+      // Tiebreaker 1 (optional): tonic context — weight kept small so it never overrides a better score
+      // Tiebreaker 2: mode commonality — tiny, just breaks pure ties
+      const effective = result.weightedScore + tonicBonus * 0.10 + modePref * 0.001
+
+      if (effective > bestEffective) {
+        bestEffective = effective
         best = {
           root: indexToNote(r),
           rootIndex: r,
           mode: scaleName,
           family: SCALE_FAMILIES[scaleName] ?? 'Church',
-          score: result.score,
+          score: result.weightedScore,
           diatonic: result.diatonic,
           borrowedFrom: result.borrowedFrom,
           diatonicChords: diatonicChordsDisplay(r, intervals),
@@ -395,25 +475,36 @@ export function detectModulations(chords: string[]): Modulation[] {
   if (chords.length <= 4) return []
 
   const parsedChords = chords.map(parseChord)
-  const globalKey = findBestKey(parsedChords)
-
-  const modulations: Modulation[] = []
   const WINDOW = 4
 
-  let currentKey = { root: globalKey.root, mode: globalKey.mode, family: globalKey.family }
+  // Home key: first window, WITH tonic bonus (first chord often is the tonic).
+  // Using all chords risks picking a "compromise" key that weakly spans both halves.
+  const homeKey = findBestKey(parsedChords.slice(0, Math.min(WINDOW, parsedChords.length)), { useTonicBonus: true })
+
+  const modulations: Modulation[] = []
+
+  let currentKey = { root: homeKey.root, mode: homeKey.mode, family: homeKey.family }
   let pendingModulation: { start: number; root: string; mode: string; family: string; count: number } | null = null
 
   for (let i = 0; i <= chords.length - WINDOW; i++) {
     const windowParsed = parsedChords.slice(i, i + WINDOW)
-    const windowBest = findBestKey(windowParsed)
+    // No tonic bonus for windows — the first chord of a window is not necessarily the new tonic
+    const windowBest = findBestKey(windowParsed, { useTonicBonus: false })
 
     const keyChanged = windowBest.root !== currentKey.root || windowBest.mode !== currentKey.mode
 
-    // Check for V-I or ii-V in window best key
+    // Check for tonal motion in the new key (I+V present, or cadential motion)
     const windowIntervals = SCALE_DEFINITIONS[windowBest.mode]
-    const hasTonalMotion = windowIntervals ? checkTonalMotion(windowParsed, windowBest.rootIndex, windowIntervals) : false
+    const hasTonalMotion = windowIntervals
+      ? checkTonalMotion(windowParsed, windowBest.rootIndex, windowIntervals)
+      : false
 
-    if (keyChanged && hasTonalMotion) {
+    // If the home key still explains this window well (≥ 0.70 weighted), it's just
+    // borrowing / modal mixture — not a genuine key centre change.
+    const homeKeyOnWindow = scoreKey(windowParsed, homeKey.rootIndex, homeKey.mode)
+    const homeStillFits = homeKeyOnWindow.weightedScore >= 0.70
+
+    if (keyChanged && hasTonalMotion && !homeStillFits) {
       if (
         pendingModulation &&
         pendingModulation.root === windowBest.root &&
@@ -421,7 +512,7 @@ export function detectModulations(chords: string[]): Modulation[] {
       ) {
         pendingModulation.count++
         if (pendingModulation.count >= 2) {
-          // Confirm modulation
+          // Confirmed: two consecutive windows agree on the new key
           modulations.push({
             startIndex: pendingModulation.start,
             endIndex: Math.min(i + WINDOW - 1, chords.length - 1),
@@ -442,8 +533,10 @@ export function detectModulations(chords: string[]): Modulation[] {
         }
       }
     } else if (!keyChanged) {
+      // Window matches current key → cancel any pending modulation
       pendingModulation = null
     }
+    // If keyChanged but no tonal motion: could be a borrowed chord or tonicisation; ignore.
   }
 
   return modulations
@@ -455,21 +548,28 @@ function checkTonalMotion(
   intervals: number[],
 ): boolean {
   const diatonic = buildDiatonicChords(rootIndex, intervals)
-  // Find V (degree 5, index 4) and I (degree 1, index 0) and ii (degree 2, index 1)
   const tonic = diatonic[0]
   const supertonic = diatonic[1]
   const dominant = diatonic[4]
+  const subdominant = diatonic[3]
 
   const valid = windowParsed.filter(Boolean) as ParsedChord[]
+  const rootsInWindow = new Set(valid.map(c => noteToIndex(c.root)))
+
+  // Strong tonal motion: I is present alongside V or IV.
+  // This catches I-V-vi-IV, I-IV-V-I, vi-IV-I-V etc.
+  const hasI = rootsInWindow.has(tonic.root)
+  const hasV = rootsInWindow.has(dominant.root)
+  const hasIV = subdominant && rootsInWindow.has(subdominant.root)
+  if (hasI && (hasV || hasIV)) return true
+
+  // Sequential cadential motion
   for (let i = 0; i < valid.length - 1; i++) {
     const cur = noteToIndex(valid[i].root)
     const next = noteToIndex(valid[i + 1].root)
-    // V → I
-    if (cur === dominant.root && next === tonic.root) return true
-    // ii → V
-    if (cur === supertonic.root && next === dominant.root) return true
-    // IV → I
-    if (diatonic[3] && cur === diatonic[3].root && next === tonic.root) return true
+    if (cur === dominant.root && next === tonic.root) return true   // V → I
+    if (cur === supertonic.root && next === dominant.root) return true // ii → V
+    if (subdominant && cur === subdominant.root && next === tonic.root) return true // IV → I
   }
   return false
 }
@@ -511,8 +611,9 @@ export function detectKey(rawChords: string[], capoFret: number): KeyAnalysis {
   const soundingKey = { root: best.root, mode: best.mode }
   const playedKeyRoot = indexToNote(playedRootIdx)
 
+  // Confidence based on weighted score: diatonic=1.0, borrowed=0.5 → thresholds shift up slightly
   const confidence: 'high' | 'medium' | 'low' =
-    best.score >= 0.85 ? 'high' : best.score >= 0.65 ? 'medium' : 'low'
+    best.score >= 0.90 ? 'high' : best.score >= 0.72 ? 'medium' : 'low'
 
   // Detect modulations on sounding chords
   const modulations = detectModulations(soundingChords)

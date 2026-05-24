@@ -10,7 +10,13 @@
       "Bash(npx create-next-app@latest *)",
       "Bash(npm install *)",
       "Bash(npm run *)",
-      "Bash(git commit -m 'feat: chord-to-key detection website \\(ChordKey\\) *)"
+      "Bash(git commit -m 'feat: chord-to-key detection website \\(ChordKey\\) *)",
+      "Bash(git push *)",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\" http://localhost:3000)",
+      "Bash(curl -s http://localhost:3000)",
+      "Bash(node -e ' *)",
+      "Bash(npx tsx *)",
+      "Bash(git commit -m 'fix: music theory engine - tiebreaker, weighted scoring, modulation detection *)"
     ]
   }
 }
