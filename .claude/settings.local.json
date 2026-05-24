@@ -16,7 +16,8 @@
       "Bash(curl -s http://localhost:3000)",
       "Bash(node -e ' *)",
       "Bash(npx tsx *)",
-      "Bash(git commit -m 'fix: music theory engine - tiebreaker, weighted scoring, modulation detection *)"
+      "Bash(git commit -m 'fix: music theory engine - tiebreaker, weighted scoring, modulation detection *)",
+      "Bash(curl -s http://localhost:3333)"
     ]
   }
 }
